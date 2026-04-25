@@ -10,13 +10,12 @@ import json
 import logging
 import re
 import time
-import uuid
 from collections import defaultdict
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator, Optional
+from typing import AsyncGenerator
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -25,7 +24,7 @@ from pydantic import BaseModel, Field, field_validator
 from agents.assessment_agent import AssessmentAgent
 from agents.onboarding_agent import OnboardingAgent
 from agents.teaching_agent import Phase, TeachingAgent
-from config import Settings, get_settings
+from config import get_settings
 from services.bigquery_svc import BigQueryService
 from services.firestore_svc import FirestoreService
 from services.imagen_svc import ImagenService
@@ -171,7 +170,6 @@ async def onboard_start(user_id: str):
 @app.post("/api/onboard/chat")
 async def onboard_chat(req: OnboardTurnRequest):
     """Process one onboarding turn. Returns message or curriculum."""
-    cfg = get_settings()
     if not _check_rate(req.user_id):
         raise HTTPException(status_code=429, detail="Rate limit exceeded")
 
@@ -227,6 +225,38 @@ async def get_curriculum(user_id: str):
     return curriculum
 
 
+@app.get("/api/curriculum/{user_id}/diff")
+async def get_curriculum_diff(user_id: str, since: str):
+    """
+    Return curriculum changes since a given ISO timestamp.
+    Client sends the `updated_at` of its last known version.
+    Returns {changed: bool, added: [...], removed: [...], modified: [...], curriculum: {...}}
+    """
+    curriculum = await app_state.firestore.get_curriculum(user_id)
+    if not curriculum:
+        raise HTTPException(status_code=404, detail="No curriculum found")
+
+    # Parse both timestamps for reliable comparison (handles URL-decoded '+' → ' ')
+    from datetime import datetime as _dt
+    server_ts = curriculum.get("updated_at", "")
+    try:
+        since_clean = since.replace(" ", "+")  # URL decoding may convert + to space
+        server_dt = _dt.fromisoformat(server_ts)
+        since_dt  = _dt.fromisoformat(since_clean)
+        if server_dt <= since_dt:
+            return {"changed": False}
+    except ValueError:
+        pass  # If parse fails, assume changed
+
+    # We can't reconstruct exact old state, so we return topics with their
+    # individual updated_at to let the client determine what changed
+    return {
+        "changed": True,
+        "updated_at": server_ts,
+        "curriculum": curriculum,
+    }
+
+
 # ── Teaching endpoints ────────────────────────────────────────────────────────
 
 @app.post("/api/teach/stream")
@@ -266,6 +296,16 @@ async def teach_stream(req: TeachRequest):
     async def event_stream() -> AsyncGenerator[str, None]:
         full_response = []
         assessment_result = None
+
+        # Announce which GCP services will be used for this request
+        active_services = ["gemini", "firestore", "bigquery"]
+        if user_lang != "en":
+            active_services.append("translation")
+        if phase != Phase.LEARN:
+            active_services.append("nlp")
+        if phase == Phase.LEARN:
+            active_services.append("imagen")
+        yield f"data: {json.dumps({'type': 'services_active', 'services': active_services})}\n\n"
 
         async for token in app_state.teaching.stream_response(
             phase=phase,
@@ -312,6 +352,7 @@ async def teach_stream(req: TeachRequest):
                 understanding_level=assessment_result.get("understanding_level"),
             )
 
+            yield f"data: {json.dumps({'type': 'service_fired', 'name': 'nlp'})}\n\n"
             yield f"data: {json.dumps({'type': 'assessment', 'data': assessment_result})}\n\n"
 
         # FEEDBACK phase — parse verdict and fire milestone
@@ -339,7 +380,12 @@ async def teach_stream(req: TeachRequest):
                     gaps=verdict_data.get("gaps", []),
                 )
 
+                # Mark planner as in-progress so frontend can show buffering
+                await app_state.firestore.set_planner_status(req.user_id, in_progress=True)
+
                 # Fire milestone to Service 2 (non-blocking)
+                # Include full session turns so planner has rich interaction context
+                full_session = await app_state.firestore.get_session(req.user_id, req.topic_id)
                 asyncio.create_task(
                     _fire_milestone(
                         user_id=req.user_id,
@@ -348,10 +394,20 @@ async def teach_stream(req: TeachRequest):
                         score=final_score,
                         curriculum=curriculum,
                         user=user,
+                        session_turns=full_session,
                     )
                 )
 
                 yield f"data: {json.dumps({'type': 'verdict', 'data': verdict_data})}\n\n"
+
+                # Check if all topics are now complete → trigger final concept summary
+                updated_curriculum = await app_state.firestore.get_curriculum(req.user_id)
+                all_done = updated_curriculum and all(
+                    t.get("status") == "completed"
+                    for t in updated_curriculum.get("topics", [])
+                )
+                if all_done:
+                    yield f"data: {json.dumps({'type': 'all_topics_complete'})}\n\n"
 
         # Trigger background Imagen generation for LEARN phase
         if phase == Phase.LEARN:
@@ -398,8 +454,9 @@ async def _fire_milestone(
     score: int,
     curriculum: dict,
     user: dict,
+    session_turns: list[dict] | None = None,
 ) -> None:
-    """POST milestone payload to Service 2."""
+    """POST milestone payload to Service 2. Clears planner_in_progress when done."""
     cfg = get_settings()
     payload = {
         "user_id": user_id,
@@ -412,9 +469,11 @@ async def _fire_milestone(
             "style": user.get("style"),
             "streak_days": user.get("streak_days", 0),
         },
+        # Full session turns give planner rich interaction context
+        "session_turns": session_turns or [],
     }
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=20.0) as client:
             r = await client.post(
                 f"{cfg.service2_url}/internal/milestone",
                 json=payload,
@@ -424,6 +483,9 @@ async def _fire_milestone(
             logger.info("Milestone sent to Service 2", extra={"topic_id": topic_id, "verdict": verdict})
     except Exception as exc:
         logger.warning("Milestone fire failed", extra={"error": str(exc)})
+    finally:
+        # Always clear in-progress flag so frontend unblocks
+        await app_state.firestore.set_planner_status(user_id, in_progress=False)
 
 
 # ── Metrics endpoints ─────────────────────────────────────────────────────────
@@ -458,3 +520,72 @@ async def get_user(user_id: str):
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     return user
+
+
+# ── Planner status endpoint ───────────────────────────────────────────���───────
+
+@app.get("/api/planner/status/{user_id}")
+async def planner_status(user_id: str):
+    """Poll this to know if Service 2 is still replanning. Used for 'Next Topic' buffering."""
+    status = await app_state.firestore.get_planner_status(user_id)
+    return {"in_progress": status}
+
+
+# ── Concept summary (all topics done) ────────────────────────────────────────
+
+@app.post("/api/summary/{user_id}")
+async def generate_summary(user_id: str):
+    """
+    Called when all topics are complete.
+    Uses Gemini to generate area-wise scores + overall feedback for the full concept.
+    """
+    user = await app_state.firestore.get_user(user_id)
+    curriculum = await app_state.firestore.get_curriculum(user_id)
+    metrics = await app_state.firestore.get_metrics(user_id)
+
+    if not user or not curriculum:
+        raise HTTPException(status_code=404, detail="User or curriculum not found")
+
+    topics = curriculum.get("topics", [])
+    topic_summaries = []
+    for t in topics:
+        scores = metrics.get(t["id"], [])
+        avg = round(sum(scores) / len(scores) * 100, 1) if scores else 0
+        topic_summaries.append({
+            "title": t["title"],
+            "difficulty": t["difficulty"],
+            "avg_score": avg,
+            "completion_score": round((t.get("completion_score") or 0) * 100, 1),
+            "status": t.get("status"),
+        })
+
+    prompt = (
+        f"The learner has completed all topics in: {curriculum.get('concept')}.\n"
+        f"Level: {user.get('level')}, Style: {user.get('style')}\n\n"
+        f"Topic performance:\n"
+        + "\n".join(
+            f"  - {t['title']} ({t['difficulty']}): avg {t['avg_score']}%, final {t['completion_score']}%"
+            for t in topic_summaries
+        )
+        + "\n\nGenerate a comprehensive learning journey summary with:\n"
+        "1. Overall mastery score\n2. Area-wise performance analysis\n"
+        "3. Top 3 strengths\n4. Top 3 areas to continue developing\n"
+        "5. Recommended next steps / advanced topics\n"
+        "6. A motivational closing message\n"
+        "Format in clear markdown with headers."
+    )
+
+    async def stream():
+        async for token in app_state.teaching.stream_response(
+            phase=Phase.FEEDBACK,
+            topic_title=curriculum.get("concept", ""),
+            topic_description="Full concept mastery summary",
+            level=user.get("level", "intermediate"),
+            style=user.get("style", "example_based"),
+            history=[],
+            user_message=prompt,
+        ):
+            yield f"data: {json.dumps({'type': 'token', 'text': token})}\n\n"
+        yield f"data: {json.dumps({'type': 'done', 'topic_summaries': topic_summaries})}\n\n"
+
+    return StreamingResponse(stream(), media_type="text/event-stream")

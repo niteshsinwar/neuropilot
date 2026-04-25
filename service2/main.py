@@ -61,6 +61,7 @@ class MilestonePayload(BaseModel):
     score: int = Field(ge=0, le=100)
     curriculum: dict
     user_profile: dict
+    session_turns: list[dict] = Field(default_factory=list)
 
 
 @app.post("/internal/milestone")

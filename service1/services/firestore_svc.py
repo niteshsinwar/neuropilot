@@ -77,6 +77,18 @@ class FirestoreService:
             {"topics": topics, "updated_at": datetime.now(timezone.utc).isoformat()}
         )
 
+    async def set_planner_status(self, user_id: str, in_progress: bool) -> None:
+        """Flag whether the background planner is currently running for this user."""
+        await self._db.collection("curricula").document(user_id).set(
+            {"planner_in_progress": in_progress}, merge=True
+        )
+
+    async def get_planner_status(self, user_id: str) -> bool:
+        doc = await self._db.collection("curricula").document(user_id).get()
+        if not doc.exists:
+            return False
+        return bool(doc.to_dict().get("planner_in_progress", False))
+
     # ── Sessions ──────────────────────────────────────────────────────────────
 
     async def append_turn(
